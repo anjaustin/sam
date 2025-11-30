@@ -1,6 +1,7 @@
 #if defined(GGML_BITNET_X86_TL2)
 #include "ggml-bitnet.h"
 #include <cstring>
+#include <cmath>
 #include <immintrin.h>
 #define GGML_BITNET_MAX_NODES 8192
 static bool initialized = false;
@@ -97,6 +98,15 @@ inline int32_t partial_max_reset(int32_t bs, void* lut_scales_) {
     }
     return 0;
 }
+// Global layer counter for per-layer dithering
+static thread_local int g_layer_counter = 0;
+static thread_local int g_total_layers = 28;  // Default for 2B model, will auto-detect
+
+// TEMPORAL DITHERING: Phase accumulator across inference calls
+// Each token generation shifts the dithering phase, spreading error over time
+static thread_local unsigned int g_temporal_phase = 0;
+static thread_local float g_temporal_accumulator = 0.0f;
+
 template<int act_k>
 inline int32_t three_lut_ctor(int8_t* qlut, bitnet_float_type* b, bitnet_float_type* lut_scales) {
 #if defined __AVX2__
@@ -104,23 +114,50 @@ inline int32_t three_lut_ctor(int8_t* qlut, bitnet_float_type* b, bitnet_float_t
     const __m256i vec_bi = _mm256_set_epi32(84, 72, 60, 48, 36, 24, 12, 0);
     float scales = *lut_scales;
     
-    // STRING THEORY: Three-stage filter cascade
-    // Stage 1 (Oscillating): Rhythmic cycling through α → 7/16 → φ
-    // Stage 2 (Layered): Progressive weighting by position
-    // Stage 3 (Trinity): Final cascade through all three constants
-    __m256 error_carry = _mm256_setzero_ps();
-    const float alpha = 0.007299f;     // Fine structure constant (1/137)
-    const float classic = 0.4375f;     // Floyd-Steinberg (7/16)
-    const float phi = 0.618f;          // Golden ratio
-    const float constants[3] = {alpha, classic, phi};
-    const float trinity_factor = alpha * classic * phi;  // ≈ 0.00197
-    const int total_chunks = act_k / 24;
-    int const_idx = 0;
-    int direction = 1;
+    // BEERBOROS: Beer-Lambert + Ouroboros + Per-Layer Dithering
+    // 
+    // Per-layer dithering strategy:
+    // - Early layers (0-33%): MORE dithering - capture subtle features
+    // - Middle layers (33-66%): BALANCED dithering - reasoning
+    // - Late layers (66-100%): LESS dithering - precision output
+    //
+    // This mimics how visual systems work:
+    // - Retina (early): high noise tolerance, pattern detection
+    // - Visual cortex (middle): feature integration
+    // - Decision areas (late): precise categorization
     
-    // Golden ratio ordered dithering pattern (±0.1618)
-    const __m256 vec_dither_0 = _mm256_set_ps(0.1618f, -0.1618f, 0.1618f, -0.1618f, 0.1618f, -0.1618f, 0.1618f, -0.1618f);
-    const __m256 vec_dither_1 = _mm256_set_ps(-0.1618f, 0.1618f, -0.1618f, 0.1618f, -0.1618f, 0.1618f, -0.1618f, 0.1618f);
+    const float alpha = 0.007299f;
+    const float classic = 0.4375f;
+    const float phi = 0.618f;
+    const float constants[3] = {alpha, classic, phi};
+    const float trinity_factor = alpha * classic * phi;
+    const float coeff1 = 0.618f;
+    const float coeff2 = 0.382f;
+    const float dither_sensitivity = 2.0f;
+    const float base_feedback = 0.25f;
+    const int total_chunks = act_k / 24;
+    const int n_passes = 3;
+    
+    // Per-layer dithering: scale base_dither by layer position
+    // Early:  φ (1.618) - golden ratio exploration
+    // Middle: 0.96369 - balanced reasoning  
+    // Late:   0.528 - precision (the magic temperature)
+    float layer_position = (float)g_layer_counter / (float)g_total_layers;
+    float layer_dither_scale;
+    if (layer_position < 0.33f) {
+        layer_dither_scale = 1.618f;   // φ - golden ratio
+    } else if (layer_position < 0.66f) {
+        layer_dither_scale = 0.96369f; // balanced
+    } else {
+        layer_dither_scale = 0.528f;   // precision temperature
+    }
+    const float base_dither = 0.1618f * layer_dither_scale;
+    
+    // Increment layer counter (wraps based on model size)
+    g_layer_counter = (g_layer_counter + 1) % g_total_layers;
+    
+    // Accumulated error - updated after each pass
+    __m256 global_error_accum = _mm256_setzero_ps();
     
     __m256i shuffle_mask = _mm256_set_epi8(
                                             0x0f, 0x0d, 0x0b, 0x09, 0x07, 0x05, 0x03, 0x01,
@@ -128,6 +165,28 @@ inline int32_t three_lut_ctor(int8_t* qlut, bitnet_float_type* b, bitnet_float_t
                                             0x0f, 0x0d, 0x0b, 0x09, 0x07, 0x05, 0x03, 0x01,
                                             0x0e, 0x0c, 0x0a, 0x08, 0x06, 0x04, 0x02, 0x00
                                             );
+    
+    // OUROBOROS: Three-pass refinement loop
+    for (int pass = 0; pass < n_passes; ++pass) {
+        __m256 error_carry = _mm256_setzero_ps();
+        __m256 prev_error1 = _mm256_setzero_ps();
+        __m256 prev_error2 = _mm256_setzero_ps();
+        int const_idx = 0;
+        int direction = 1;
+        
+        // Feedback strength scales with pass number
+        // Pass 1: no feedback (collecting initial error)
+        // Pass 2: base_feedback (first correction)
+        // Pass 3: base_feedback * phi (refined correction, slightly gentler)
+        float pass_feedback = (pass == 0) ? 0.0f : 
+                              (pass == 1) ? base_feedback : 
+                                            base_feedback * phi;
+        
+        __m256 feedback_correction = _mm256_mul_ps(global_error_accum, _mm256_set1_ps(pass_feedback));
+        
+        // Reset error accumulator for this pass (to collect residual)
+        __m256 pass_error_accum = _mm256_setzero_ps();
+        
 #pragma unroll
     for (int k = 0; k < act_k / 24; ++k) {
         __m256 vec_b0 = _mm256_i32gather_ps(b + k * 24 + 0, vec_bi, 1);
@@ -137,19 +196,106 @@ inline int32_t three_lut_ctor(int8_t* qlut, bitnet_float_type* b, bitnet_float_t
         // Scale activations
         __m256 vec_b0_scaled = _mm256_mul_ps(vec_b0, _mm256_set1_ps(scales));
         __m256 vec_b1_scaled = _mm256_mul_ps(vec_b1, _mm256_set1_ps(scales));
-        __m256 vec_b2_scaled = _mm256_mul_ps(vec_b2, _mm256_set1_ps(scales));
         
-        // THE WALL: Apply bidirectional error diffusion (serpentine)
+        // OUROBOROS: Apply feedback correction from previous pass
+        if (pass > 0) {
+            vec_b0_scaled = _mm256_add_ps(vec_b0_scaled, feedback_correction);
+            vec_b1_scaled = _mm256_add_ps(vec_b1_scaled, feedback_correction);
+        }
+        __m256 vec_b2_scaled = _mm256_mul_ps(vec_b2, _mm256_set1_ps(scales));
+        if (pass > 0) {
+            vec_b2_scaled = _mm256_add_ps(vec_b2_scaled, feedback_correction);
+        }
+        
+        // Apply bidirectional error diffusion (serpentine)
         if (direction > 0) {
             vec_b0_scaled = _mm256_add_ps(vec_b0_scaled, error_carry);
         } else {
             vec_b2_scaled = _mm256_add_ps(vec_b2_scaled, error_carry);
         }
         
-        // THE WALL: Apply golden ratio dithering (high-frequency)
-        vec_b0_scaled = _mm256_add_ps(vec_b0_scaled, vec_dither_0);
-        vec_b1_scaled = _mm256_add_ps(vec_b1_scaled, vec_dither_1);
-        vec_b2_scaled = _mm256_add_ps(vec_b2_scaled, vec_dither_0);
+        // BEER-OUROBOROS: Beer-Lambert decay + 3-pass iterative refinement
+        // 
+        // Combines:
+        // - Beer-Lambert light attenuation for smooth, natural decay
+        // - Ouroboros 3-pass error feedback for precision
+        //
+        // The best of both worlds:
+        // - Philosophy/nuance from Beer's gentle preservation
+        // - Math precision from Ouroboros's iterative refinement
+        
+        __m256 abs_b0 = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), vec_b0_scaled);
+        __m256 abs_b1 = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), vec_b1_scaled);
+        __m256 abs_b2 = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), vec_b2_scaled);
+        __m256 avg_abs = _mm256_mul_ps(
+            _mm256_add_ps(_mm256_add_ps(abs_b0, abs_b1), abs_b2),
+            _mm256_set1_ps(1.0f / 3.0f)
+        );
+        
+        // Beer-Lambert: exp(-αx) with α = fine structure constant
+        // Light passing through the medium of quantization
+        const float absorption_coeff = 0.00729f;  // Fine structure constant α
+        __m256 optical_depth = _mm256_mul_ps(avg_abs, _mm256_set1_ps(absorption_coeff));
+        __m256 optical_sq = _mm256_mul_ps(optical_depth, optical_depth);
+        __m256 transmittance = _mm256_div_ps(
+            _mm256_set1_ps(1.0f),
+            _mm256_add_ps(
+                _mm256_add_ps(_mm256_set1_ps(1.0f), optical_depth),
+                _mm256_mul_ps(optical_sq, _mm256_set1_ps(0.5f))
+            )
+        );
+        __m256 dither_scale = _mm256_mul_ps(_mm256_set1_ps(base_dither), transmittance);
+        
+        // R2 SEQUENCE + TEMPORAL DITHERING
+        // Low-discrepancy quasi-random sequence based on plastic constant
+        // PLUS temporal phase shift that evolves across token generations
+        // 
+        // Plastic constant: p = 1.32471795724...
+        // α1 = 1/p ≈ 0.7548776662
+        // α2 = 1/p² ≈ 0.5698402910
+        // 
+        // R2(n) = (0.5 + n*α1 + temporal_phase, 0.5 + n*α2) mod 1
+        // 
+        // Temporal phase advances by golden ratio each inference call,
+        // ensuring error spreads evenly over time (like temporal anti-aliasing)
+        const float alpha1 = 0.7548776662f;
+        const float alpha2 = 0.5698402910f;
+        const float alpha3 = 0.4301597090f;  // 1 - α2 for third dimension
+        const float phi_temporal = 0.618033988749f;  // Golden ratio for temporal advance
+        
+        // Temporal phase: advances each chunk, wraps at 1.0
+        float temporal_offset = g_temporal_accumulator;
+        g_temporal_accumulator = fmodf(g_temporal_accumulator + phi_temporal * 0.001f, 1.0f);
+        g_temporal_phase++;
+        
+        // Generate R2 sequence values with temporal modulation
+        // Map from [0,1] to [-1,1]: val * 2 - 1
+        float r2_base = (float)k;
+        
+        float r2_0[8], r2_1[8], r2_2[8];
+        for (int i = 0; i < 8; i++) {
+            float n = r2_base * 8.0f + (float)i;
+            // Add temporal offset to first dimension - creates time-varying pattern
+            float v0 = fmodf(0.5f + n * alpha1 + temporal_offset, 1.0f) * 2.0f - 1.0f;
+            float v1 = fmodf(0.5f + n * alpha2 + temporal_offset * phi_temporal, 1.0f) * 2.0f - 1.0f;
+            float v2 = fmodf(0.5f + n * alpha3 + temporal_offset * alpha1, 1.0f) * 2.0f - 1.0f;
+            r2_0[i] = v0;
+            r2_1[i] = v1;
+            r2_2[i] = v2;
+        }
+        
+        __m256 seq_0 = _mm256_set_ps(r2_0[7], r2_0[6], r2_0[5], r2_0[4], r2_0[3], r2_0[2], r2_0[1], r2_0[0]);
+        __m256 seq_1 = _mm256_set_ps(r2_1[7], r2_1[6], r2_1[5], r2_1[4], r2_1[3], r2_1[2], r2_1[1], r2_1[0]);
+        __m256 seq_2 = _mm256_set_ps(r2_2[7], r2_2[6], r2_2[5], r2_2[4], r2_2[3], r2_2[2], r2_2[1], r2_2[0]);
+        
+        __m256 adaptive_dither_0 = _mm256_mul_ps(dither_scale, seq_0);
+        __m256 adaptive_dither_1 = _mm256_mul_ps(dither_scale, seq_1);
+        __m256 adaptive_dither_2 = _mm256_mul_ps(dither_scale, seq_2);
+        
+        // Apply adaptive dithering
+        vec_b0_scaled = _mm256_add_ps(vec_b0_scaled, adaptive_dither_0);
+        vec_b1_scaled = _mm256_add_ps(vec_b1_scaled, adaptive_dither_1);
+        vec_b2_scaled = _mm256_add_ps(vec_b2_scaled, adaptive_dither_2);
         
         // Round to integer
         __m256 vec_b0_rounded = _mm256_round_ps(vec_b0_scaled, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
@@ -161,7 +307,7 @@ inline int32_t three_lut_ctor(int8_t* qlut, bitnet_float_type* b, bitnet_float_t
         __m256 error1 = _mm256_sub_ps(vec_b1_scaled, vec_b1_rounded);
         __m256 error2 = _mm256_sub_ps(vec_b2_scaled, vec_b2_rounded);
         
-        // STRING THEORY: Three-stage filter cascade
+        // BLACKBIRD: Four-stage filter cascade
         __m256 total_error = _mm256_add_ps(_mm256_add_ps(error0, error1), error2);
         
         // Stage 1 (Oscillating): Rhythmic cycling through constants
@@ -179,13 +325,21 @@ inline int32_t three_lut_ctor(int8_t* qlut, bitnet_float_type* b, bitnet_float_t
         }
         
         // Stage 3 (Trinity): Cascade through all three
-        // Combined: oscillating base × layered envelope × trinity polish
-        float combined_rate = osc_rate * layer_weight * trinity_factor;
+        float combined_rate = osc_rate * layer_weight * trinity_factor * 100.0f;
         
-        // Scale up to keep signal in reasonable range (trinity_factor is tiny)
-        combined_rate = combined_rate * 100.0f;  // Normalize
+        // Stage 4 (Dark Side): ATHENA: Golden ratio two-pole noise shaping
+        // Two-pole filter: shaped = error - prev1*c1 - prev2*c2
+        __m256 shaped_error = _mm256_sub_ps(
+            _mm256_sub_ps(
+                total_error,
+                _mm256_mul_ps(prev_error1, _mm256_set1_ps(coeff1))
+            ),
+            _mm256_mul_ps(prev_error2, _mm256_set1_ps(coeff2))
+        );
+        prev_error2 = prev_error1;
+        prev_error1 = total_error;
         
-        error_carry = _mm256_mul_ps(total_error, _mm256_set1_ps(combined_rate));
+        error_carry = _mm256_mul_ps(shaped_error, _mm256_set1_ps(combined_rate));
         
         // Flip direction for next chunk (serpentine)
         direction = -direction;
@@ -251,8 +405,16 @@ inline int32_t three_lut_ctor(int8_t* qlut, bitnet_float_type* b, bitnet_float_t
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(qlut_i8 + k * 256 + 5 * 32 + 0), ix[5]);
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(qlut_i8 + k * 256 + 6 * 32 + 0), ix[6]);
         _mm256_storeu_si256(reinterpret_cast<__m256i*>(qlut_i8 + k * 256 + 7 * 32 + 0), ix[7]);
+        
+        // OUROBOROS: Accumulate error for this pass
+        pass_error_accum = _mm256_add_ps(pass_error_accum, total_error);
 
-    }
+    } // end k loop
+    
+        // Update global error with this pass's residual (for next pass)
+        global_error_accum = pass_error_accum;
+    
+    } // end OUROBOROS three-pass loop
 
     *lut_scales = scales;
 #endif
@@ -266,20 +428,33 @@ inline int32_t two_lut_ctor(int8_t* qlut, bitnet_float_type* b, bitnet_float_typ
     const __m256i vec_bi = _mm256_set_epi32(56, 48, 40, 32, 24, 16, 8, 0);
     float scales = *lut_scales;
     
-    // STRING THEORY: Three-stage filter cascade
+    // BEERBOROS: Per-layer dithering for two_lut_ctor
     __m256 error_carry = _mm256_setzero_ps();
+    __m256 prev_error1 = _mm256_setzero_ps();
+    __m256 prev_error2 = _mm256_setzero_ps();
     const float alpha = 0.007299f;
     const float classic = 0.4375f;
     const float phi = 0.618f;
     const float constants[3] = {alpha, classic, phi};
     const float trinity_factor = alpha * classic * phi;
+    const float coeff1 = 0.618f;
+    const float coeff2 = 0.382f;
+    const float dither_sensitivity = 2.0f;
     const int total_chunks = act_k / 16;
     int const_idx = 0;
     int direction = 1;
     
-    // Golden ratio ordered dithering pattern (±0.1618)
-    const __m256 vec_dither_0 = _mm256_set_ps(0.1618f, -0.1618f, 0.1618f, -0.1618f, 0.1618f, -0.1618f, 0.1618f, -0.1618f);
-    const __m256 vec_dither_1 = _mm256_set_ps(-0.1618f, 0.1618f, -0.1618f, 0.1618f, -0.1618f, 0.1618f, -0.1618f, 0.1618f);
+    // Per-layer dithering (same logic as three_lut_ctor)
+    float layer_position = (float)g_layer_counter / (float)g_total_layers;
+    float layer_dither_scale;
+    if (layer_position < 0.33f) {
+        layer_dither_scale = 1.618f;   // φ - golden ratio
+    } else if (layer_position < 0.66f) {
+        layer_dither_scale = 0.96369f; // balanced
+    } else {
+        layer_dither_scale = 0.528f;   // precision temperature
+    }
+    const float base_dither = 0.1618f * layer_dither_scale;
     
     __m256i shuffle_mask = _mm256_set_epi8(
                                             0x0f, 0x0d, 0x0b, 0x09, 0x07, 0x05, 0x03, 0x01,
@@ -303,9 +478,47 @@ inline int32_t two_lut_ctor(int8_t* qlut, bitnet_float_type* b, bitnet_float_typ
             vec_b1_scaled = _mm256_add_ps(vec_b1_scaled, error_carry);
         }
         
-        // Apply golden ratio dithering (high-frequency)
-        vec_b0_scaled = _mm256_add_ps(vec_b0_scaled, vec_dither_0);
-        vec_b1_scaled = _mm256_add_ps(vec_b1_scaled, vec_dither_1);
+        // BEERBOROS: Blue noise dithering with Beer-Lambert decay
+        __m256 abs_b0 = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), vec_b0_scaled);
+        __m256 abs_b1 = _mm256_andnot_ps(_mm256_set1_ps(-0.0f), vec_b1_scaled);
+        __m256 avg_abs = _mm256_mul_ps(
+            _mm256_add_ps(abs_b0, abs_b1),
+            _mm256_set1_ps(0.5f)
+        );
+        
+        // Beer-Lambert decay
+        const float absorption_coeff = 0.00729f;
+        __m256 optical_depth = _mm256_mul_ps(avg_abs, _mm256_set1_ps(absorption_coeff));
+        __m256 optical_sq = _mm256_mul_ps(optical_depth, optical_depth);
+        __m256 transmittance = _mm256_div_ps(
+            _mm256_set1_ps(1.0f),
+            _mm256_add_ps(
+                _mm256_add_ps(_mm256_set1_ps(1.0f), optical_depth),
+                _mm256_mul_ps(optical_sq, _mm256_set1_ps(0.5f))
+            )
+        );
+        __m256 dither_scale = _mm256_mul_ps(_mm256_set1_ps(base_dither), transmittance);
+        
+        // R2 SEQUENCE + TEMPORAL DITHERING for two vectors
+        const float alpha1 = 0.7548776662f;
+        const float alpha2 = 0.5698402910f;
+        const float phi_temporal = 0.618033988749f;
+        
+        // Temporal phase modulation (shared with three_lut_ctor)
+        float temporal_offset = g_temporal_accumulator;
+        
+        float r2_base = (float)k;
+        float r2_0[8], r2_1[8];
+        for (int i = 0; i < 8; i++) {
+            float n = r2_base * 8.0f + (float)i;
+            r2_0[i] = fmodf(0.5f + n * alpha1 + temporal_offset, 1.0f) * 2.0f - 1.0f;
+            r2_1[i] = fmodf(0.5f + n * alpha2 + temporal_offset * phi_temporal, 1.0f) * 2.0f - 1.0f;
+        }
+        
+        __m256 seq_0 = _mm256_set_ps(r2_0[7], r2_0[6], r2_0[5], r2_0[4], r2_0[3], r2_0[2], r2_0[1], r2_0[0]);
+        __m256 seq_1 = _mm256_set_ps(r2_1[7], r2_1[6], r2_1[5], r2_1[4], r2_1[3], r2_1[2], r2_1[1], r2_1[0]);
+        vec_b0_scaled = _mm256_add_ps(vec_b0_scaled, _mm256_mul_ps(dither_scale, seq_0));
+        vec_b1_scaled = _mm256_add_ps(vec_b1_scaled, _mm256_mul_ps(dither_scale, seq_1));
         
         // Round to integer
         __m256 vec_b0_rounded = _mm256_round_ps(vec_b0_scaled, _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
@@ -315,7 +528,7 @@ inline int32_t two_lut_ctor(int8_t* qlut, bitnet_float_type* b, bitnet_float_typ
         __m256 error0 = _mm256_sub_ps(vec_b0_scaled, vec_b0_rounded);
         __m256 error1 = _mm256_sub_ps(vec_b1_scaled, vec_b1_rounded);
         
-        // STRING THEORY: Three-stage filter cascade
+        // METIS: Five-stage filter cascade
         __m256 total_error = _mm256_add_ps(error0, error1);
         
         // Stage 1: Oscillating
@@ -332,9 +545,21 @@ inline int32_t two_lut_ctor(int8_t* qlut, bitnet_float_type* b, bitnet_float_typ
             layer_weight = phi;
         }
         
-        // Stage 3: Trinity cascade, normalized
+        // Stage 3: Trinity cascade
         float combined_rate = osc_rate * layer_weight * trinity_factor * 100.0f;
-        error_carry = _mm256_mul_ps(total_error, _mm256_set1_ps(combined_rate));
+        
+        // Stage 4: MULTI-POLE noise shaping
+        __m256 shaped_error = _mm256_sub_ps(
+            _mm256_sub_ps(
+                total_error,
+                _mm256_mul_ps(prev_error1, _mm256_set1_ps(coeff1))
+            ),
+            _mm256_mul_ps(prev_error2, _mm256_set1_ps(coeff2))
+        );
+        prev_error2 = prev_error1;
+        prev_error1 = total_error;
+        
+        error_carry = _mm256_mul_ps(shaped_error, _mm256_set1_ps(combined_rate));
         
         // Flip direction for next chunk (serpentine)
         direction = -direction;
